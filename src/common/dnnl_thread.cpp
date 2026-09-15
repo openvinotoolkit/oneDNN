@@ -121,7 +121,7 @@ void parallel(int nthr, const std::function<void(int, int)> &f) {
         } else {
             // Synchronous threadpools finish before returning: do not copy f.
             tp->parallel_for(
-                nthr, [&](int ithr, int nthr) { body(ithr, nthr, f); });
+                    nthr, [&](int ithr, int nthr) { body(ithr, nthr, f); });
         }
     }
 #endif
