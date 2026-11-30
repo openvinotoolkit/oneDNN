@@ -1579,7 +1579,8 @@ void jit_brgemm_amx_uker_base_t::process_output_range(
         // already done by per-MN compensation) and apply the current
         // K-group's scales BEFORE alpha_beta accumulation.
         if (brg.has_per_k_scales() && !bi.skip_accumulation) {
-            if (!brg.with_per_mn_compensation) vcvtdq2ps(zmm, zmm);
+            if (brg.is_int8 && !brg.with_per_mn_compensation)
+                vcvtdq2ps(zmm, zmm);
 
             const Xbyak::Zmm scaled_zmm = vmm_mask(zmm, true, false, k_mask);
             // Apply K-wei_scales if present (pre-loaded per-ldb vector).
@@ -3196,6 +3197,9 @@ void jit_brgemm_amx_uker_base_t::generate() {
             && IMPLICATION(
                     brg.is_f32 || brg.is_bf16, brg.dt_c == data_type::f32)
             && IMPLICATION(brg.is_int8, brg.is_integer_acc())
+            // Per-K scales must be applied to this call's partial sums only,
+            // before they are added to C, so C cannot be preloaded into tiles.
+            && !brg.has_per_k_scales()
             && brg.brgattr.bd_mask_level == 0;
     need_to_apply_alpha_beta_
             = (brg.beta != 0.f && !may_load_accumulators_) || brg.alpha != 1.f;
