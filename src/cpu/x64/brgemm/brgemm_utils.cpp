@@ -933,9 +933,23 @@ status_t brgemm_blocking_vmm(brgemm_desc_t *brg) {
     }
 
     const int min_block = nstl::max(1, max_vpad);
+    if (max_bcast_block == 0) max_bcast_block = 1;
+    const bool few_regs
+            = utils::one_of(brg->isa_impl, avx2, avx2_vnni, avx2_vnni_2);
+    // Keep enough accumulators on register-constrained ISAs to cover FMA
+    // latency (~2 ports x 4-5 cycles) even when the A slice exceeds L1.
+    constexpr int min_avx2_accumulators = 10;
+    dim_t target_accs = 0;
+    if (few_regs) {
+        const dim_t min_rows = nstl::max<dim_t>(brg->bcast_dim, min_block);
+        const dim_t eff_rows = nstl::min<dim_t>(min_rows, max_bcast_block);
+        target_accs = nstl::min<dim_t>(
+                min_avx2_accumulators, eff_rows * adj_ld_block2);
+    }
 
     float best_bd_block_eff = 0.f;
-    if (max_bcast_block == 0) max_bcast_block = 1;
+    float best_fallback_eff = 0.f;
+    int fallback_bd_block = max_bcast_block;
     brg->bd_block = max_bcast_block;
     for (int bd_block = max_bcast_block; bd_block >= min_block; bd_block--) {
         // avoid msvc warning 'potential divide by zero'
@@ -953,11 +967,20 @@ status_t brgemm_blocking_vmm(brgemm_desc_t *brg) {
         float block_foot_print = static_cast<float>(brg->typesize_A)
                 * static_cast<float>(bd_block)
                 * static_cast<float>(brg->reduce_dim);
-        if (block_foot_print <= static_cast<float>(L1)
+        const bool enough_accs
+                = static_cast<dim_t>(bd_block) * adj_ld_block2 >= target_accs;
+        if (block_foot_print <= static_cast<float>(L1) && enough_accs
                 && (bd_block_eff > best_bd_block_eff)) {
             brg->bd_block = bd_block;
             best_bd_block_eff = bd_block_eff;
+        } else if (few_regs && enough_accs
+                && (bd_block_eff > best_fallback_eff)) {
+            fallback_bd_block = bd_block;
+            best_fallback_eff = bd_block_eff;
         }
+    }
+    if (few_regs && best_bd_block_eff == 0.f && best_fallback_eff > 0.f) {
+        brg->bd_block = fallback_bd_block;
     }
     brg->bdb = brg->bcast_dim / brg->bd_block;
     brg->bdb_tail = brg->bcast_dim % brg->bd_block;

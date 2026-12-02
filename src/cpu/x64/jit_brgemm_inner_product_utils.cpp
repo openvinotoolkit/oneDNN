@@ -729,6 +729,24 @@ status_t jit_brgemm_ip_fwd_conf_t::init_conf(cpu_isa_t isa,
         jbgp.K = jbgp.ic <= jbgp.ic_block ? jbgp.ic : rnd_dn(jbgp.ic, k_blk);
         jbgp.nb_ic_blocking = static_cast<int>(jbgp.nb_ic);
         jbgp.gemm_batch_size = 1;
+        const bool is_plain_or_prepack = !jbgp.weights_decompression
+                || jbgp.wei_decomp_algo == weights_decomp_kind_t::prepack;
+        if (avx2_small_os && !is_int8 && !small_ic && is_plain_or_prepack
+                && !jbgp.with_grouped_weights_decompression) {
+            // Cap K on AVX2 small-OS so A's bd_block=4 slice fits in L1/2
+            // (1024 on 32 KiB L1d) and prepack buffers stay L2-resident
+            // without starving accumulators.
+            const size_t l1_half = platform::get_per_core_cache_size(1) / 2;
+            const size_t src_dt_sz = types::data_type_size(jbgp.src_dt);
+            const size_t row_k_bytes = size_t(4) * src_dt_sz * k_blk;
+            const int avx2_small_os_nb_ic = nstl::max<int>(
+                    1, static_cast<int>(l1_half / row_k_bytes));
+            const int avx2_small_os_k = k_blk * avx2_small_os_nb_ic;
+            if (jbgp.ic > avx2_small_os_k) {
+                jbgp.nb_ic_blocking = avx2_small_os_nb_ic;
+                jbgp.K = avx2_small_os_k;
+            }
+        }
     } else if (!jbgp.use_buffer_a && use_parallel_ic_reduction) {
         const int min_chunk_sz = 16;
         const int num_min_chunk_sz
