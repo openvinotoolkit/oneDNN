@@ -2768,6 +2768,38 @@ protected:
     }
 
     /**
+    * @brief avx2_vnni_2 helper: loads up to 16 contiguous F32 values from
+    *        ptr[reg + offset] and down-converts them to 16 bf16 values
+    *        packed into a single Ymm.
+    *        A Ymm holds only 8 F32 values, so data is loaded in two halves.
+    *        Elements beyond `nelems` are set to zero.
+    *
+    * @param dst Destination register
+    * @param tmp Temporary register
+    * @param nelems Number of valid F32 elements to load
+    */
+    void load_f32_and_downcvt_ymm(const Ymm &dst, const Ymm &tmp,
+            const Xbyak::Reg64 &reg, int64_t offset, int nelems) {
+        assert(nelems >= 0 && nelems <= 16);
+        assert(is_superset(conf_->isa, avx2_vnni_2));
+        constexpr int half_elems = 8;
+        constexpr int f32_sz = static_cast<int>(sizeof(float));
+        auto load_half = [&](const Ymm &vmm, int64_t off, int n) {
+            if (n >= half_elems)
+                vmovups(vmm, ptr[reg + off]);
+            else if (n > 0)
+                load_bytes(vmm, reg, off, n * f32_sz);
+            else
+                uni_vpxor(vmm, vmm, vmm);
+        };
+        load_half(dst, offset, nstl::min(nelems, half_elems));
+        load_half(tmp, offset + half_elems * f32_sz, nelems - half_elems);
+        vcvtneps2bf16(Xmm(dst.getIdx()), dst, Xbyak::VexEncoding);
+        vcvtneps2bf16(Xmm(tmp.getIdx()), tmp, Xbyak::VexEncoding);
+        vinserti128(dst, dst, Xmm(tmp.getIdx()), 1);
+    }
+
+    /**
     * @brief Decompresses values by applying zero point shift, data type conversion, and scaling.
     * @tparam Vmm Vector register type used for computation
     * @param input Vector register containing input values to be decompressed
@@ -4067,6 +4099,13 @@ void jit_brgemm_matmul_copy_b_bf16_t<Vmm>::copy_2x32(
                 / elems_per_byte;
         const auto reg_src_load
                 = is_dynamic_stride && k % 2 != 0 ? reg_src_load_1 : reg_src;
+        if (std::is_same<Vmm, Xbyak::Ymm>::value && conf_->is_bf32) {
+            assert(!conf_->is_wei_zp_per_n && !conf_->apply_scales_in_buffer_b);
+            const int nelems = nstl::min(ncolumns - n, (int)n_blk_step);
+            load_f32_and_downcvt_ymm(Ymm(src_reg.getIdx()),
+                    Ymm(vmm_tmp.getIdx()), reg_src_load, offset, nelems);
+            return;
+        }
         auto load_addr = maybe_EVEX_compress_addr(reg_src_load, offset);
         if (!isa_has_masks(conf_->isa)) {
             if (is_tail)
@@ -5680,7 +5719,10 @@ void jit_brgemm_matmul_copy_b_transposed_t<Ymm>::copy_row_x_col(
 
         const bool is_tail = columns_tail > 0;
 
-        if (conf_->is_f32_with_int_wei) {
+        if (is_bf32_) {
+            load_f32_and_downcvt_ymm(vmm_src, tmp_vmm(1), reg_src,
+                    i * src_stride_, is_tail ? columns_tail : k_blk_step_);
+        } else if (conf_->is_f32_with_int_wei) {
             const auto src_offset = (i * src_stride_) / src_elems_per_byte_;
             const auto addr = maybe_EVEX_compress_addr(reg_src, src_offset);
             const auto xmm_preload = Xmm(vmm_src.getIdx());
@@ -6911,6 +6953,13 @@ private:
 status_t create_brgemm_matmul_copy_b(
         std::unique_ptr<jit_brgemm_matmul_copy_b_t> &copy_ker,
         const brgemm_matmul_conf_t *conf) {
+    // f32 -> bf16 weights conversion (bf32) on non-AVX512 ISAs relies on
+    // the VEX-encoded `vcvtneps2bf16 xmm, ymm` (AVX-NE-CONVERT), which is
+    // available only starting from avx2_vnni_2.
+    if (conf->is_bf32 && !is_superset(conf->isa, avx512_core)
+            && !is_superset(conf->isa, avx2_vnni_2))
+        return status::unimplemented;
+
     const bool is_bf16 = !conf->is_xf16_fp8
             && everyone_is(data_type::bf16, conf->src_dt, conf->wei_dt);
     const bool is_f32 = everyone_is(data_type::f32, conf->src_dt, conf->wei_dt);
