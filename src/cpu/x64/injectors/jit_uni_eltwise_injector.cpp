@@ -938,6 +938,39 @@ void jit_uni_eltwise_injector_t<isa, Wmm>::soft_relu_compute_vector_fwd(
 template <cpu_isa_t isa, typename Wmm>
 void jit_uni_eltwise_injector_t<isa, Wmm>::logistic_compute_vector_fwd(
         const Vmm &vmm_src) {
+    if (is_avx512_) {
+        // y = 1 / (1 + exp(-s)), 2^n is applied by vscalefps.
+        // s is clamped to [-87, 30] to keep all values normal and finite.
+        // Like the reference, y = 0 for s < -87 and for NaN.
+        // k_mask_ = (s >= -87), false for NaN
+        h->vcmpps(k_mask_, vmm_src, table_val(logistic_avx512_lbound),
+                0x1d /* _CMP_GE_OQ */);
+        h->vmaxps(vmm_src, vmm_src, table_val(logistic_avx512_lbound));
+        h->vminps(vmm_src, vmm_src, table_val(logistic_avx512_ubound));
+        // v = -s
+        h->uni_vxorps(vmm_src, vmm_src, table_val(sign_mask));
+        // n = round_to_nearest(v * log2(e))
+        h->vmulps(vmm_aux(0), vmm_src, table_val(exp_log2ef));
+        h->vrndscaleps(vmm_aux(0), vmm_aux(0), _op_near);
+        // r = v - n * ln(2), |r| <= ln(2) / 2
+        h->vfnmadd231ps(vmm_src, vmm_aux(0), table_val(ln2f));
+        // exp(r) ~ 1 + r * (p1 + r * (p2 + r * (p3 + r * (p4 + r * p5))))
+        h->vmovups(vmm_aux(1), table_val(exp_pol, 4));
+        h->vfmadd213ps(vmm_aux(1), vmm_src, table_val(exp_pol, 3));
+        h->vfmadd213ps(vmm_aux(1), vmm_src, table_val(exp_pol, 2));
+        h->vfmadd213ps(vmm_aux(1), vmm_src, table_val(exp_pol, 1));
+        h->vfmadd213ps(vmm_aux(1), vmm_src, table_val(exp_pol, 0));
+        h->vfmadd213ps(vmm_aux(1), vmm_src, table_val(one));
+        // exp(v) = exp(r) * 2^n
+        h->vscalefps(vmm_aux(1), vmm_aux(1), vmm_aux(0));
+        // d = 1 + exp(-s)
+        h->vaddps(vmm_aux(1), vmm_aux(1), table_val(one));
+        // y = 1 / d where s >= -87, y = 0 where s < -87 or s is NaN
+        h->vmovups(vmm_src, table_val(one));
+        h->vdivps(vmm_src | k_mask_ | Xbyak::util::T_z, vmm_src, vmm_aux(1));
+        return;
+    }
+
     // To avoid exp(x) overflow happened at x > logf(FLT_MAX), negate positive,
     // compute exp(x), where x <= 0 to get 0 <= exp(x) <= 1 and restore value
     // sign at the end. This is possible due to logistic is symmetric function.
@@ -2265,7 +2298,9 @@ void jit_uni_eltwise_injector_t<isa, Wmm>::register_table_entries() {
     // exp(x) constants
     static const table_t exp_consts {{exp_log2ef, {0x3fb8aa3b, true}},
             {exp_ln_flt_max_f, {0x42b17218, true}},
-            {exp_ln_flt_min_f, {0xc2aeac50, true}}};
+            {exp_ln_flt_min_f, {0xc2aeac50, true}},
+            {logistic_avx512_lbound, {0xc2ae0000, true}}, // -87.f
+            {logistic_avx512_ubound, {0x41f00000, true}}}; // 30.f
 
     // exp(x) polynomial approximation
     static const table_t exp_polynomial {

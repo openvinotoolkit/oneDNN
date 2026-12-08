@@ -290,6 +290,8 @@ private:
         exp_log2ef, // 1.44269502f - formula-based for approx
         exp_ln_flt_max_f, // logf(FLT_MAX) - max normal value
         exp_ln_flt_min_f, // logf(FLT_MIN) - min normal value
+        logistic_avx512_lbound, // -87.f: 1 / (1 + exp(87)) is still normal
+        logistic_avx512_ubound, // 30.f: logistic(x) == 1.f in fp32 for x > 17
         exp_pol, // see correspondent table for float values
         // e^(2*x)+2*e^x+2 = FLT_MAX; x =~ 44.36141952603634
         fwd_mish_max_x_for_equation_f,
