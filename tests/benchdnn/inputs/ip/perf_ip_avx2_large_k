@@ -1,0 +1,20 @@
+# FP32 inner-product workloads for OpenVINO #40573.
+# For an OpenMP build, set ONEDNN_MAX_CPU_ISA=AVX2 and OMP_NUM_THREADS=8.
+# From <build>/tests/benchdnn, run benchdnn with --mode=P --ip
+# --batch=inputs/ip/perf_ip_avx2_large_k. Check for brgemm:avx2.
+
+--reset --dir=FWD_I --dt=f32
+
+# Sweep IC at fixed M and OC to expose the throughput drop at large K.
+mb64ic1024oc4096
+mb64ic2048oc4096
+mb64ic4096oc4096
+mb64ic8192oc4096
+
+# Compare a reduction tail and a control beyond the small-M path.
+mb64ic4097oc4096
+mb81ic4096oc4096
+
+# Cover the OpenVINO MatMul + ReLU case.
+--attr-post-ops=relu
+mb64ic8192oc4096
