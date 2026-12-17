@@ -702,11 +702,12 @@ status_t brgemm_inner_product_fwd_t<isa>::execute_forward(
                 auto wei_scales_ptr = wei_scales
                         + wei_scales_oc_stride * oc * wei_scales_dt_size;
 
-                const auto ic_tail_size = is_u3
-                        ? div_up(jbgp.ic - (ic + ic_block * jbgp.ic_block),
-                                  ic_internal_block)
-                        : (jbgp.ic - (ic + ic_block * jbgp.ic_block))
-                                / ic_internal_block;
+                // Round up: a K tail that ends inside a packed byte (odd K
+                // for 4-bit weights, K % 4 != 0 for u2) still has to be
+                // decompressed up to its last column.
+                const auto ic_tail_size
+                        = div_up(jbgp.ic - (ic + ic_block * jbgp.ic_block),
+                                ic_internal_block);
                 if (jbgp.with_grouped_weights_decompression) {
                     weights_decompression_runtime_params_t rt_params = {};
                     auto ic_size = ic_tail_size;
