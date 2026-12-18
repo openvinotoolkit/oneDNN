@@ -3558,8 +3558,14 @@ void jit_brgemm_kernel_t<Wmm>::gemm_microkernel_dyn_quant(int bd_block2,
                         return 1;
                     }
                 }();
+                // With dynamic quantization rd_block is the source quantization
+                // group, so a distance of one rd_block grows with the group.
+                // A farther prefetch only adds misses on DRAM-bound weights
+                // (M=1 with a weight matrix larger than the LLC), so keep the
+                // distance of a 32-element block.
+                const int prefetch_rd = nstl::min(brg.rd_block, 32);
                 prefetcht0(ptr[reg_aux_B + B_offset(prefetch_count_B++, rd)
-                        + brg.LDB * brg.rd_block * brg.typesize_B
+                        + brg.LDB * prefetch_rd * brg.typesize_B
                                 / typesize_scale]);
             }
             for (int ld = 0; ld < ld_block2; ld++) {
