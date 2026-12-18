@@ -506,5 +506,13 @@ INSTANTIATE_TEST_SUITE_P(TestInnerProductForward, inner_product_test_float,
                 inprod_test_params_float {prop_kind::forward,
                         memory::format_tag::nc, memory::format_tag::oi,
                         memory::format_tag::x, memory::format_tag::nc,
-                        EXPAND_SIZES_2D(2, 8, 16, 1, 1)}));
+                        EXPAND_SIZES_2D(2, 8, 16, 1, 1)},
+                inprod_test_params_float {prop_kind::forward,
+                        memory::format_tag::any, memory::format_tag::any,
+                        memory::format_tag::x, memory::format_tag::any,
+                        EXPAND_SIZES_2D(64, 4096, 64, 1, 1)},
+                inprod_test_params_float {prop_kind::forward,
+                        memory::format_tag::any, memory::format_tag::any,
+                        memory::format_tag::undef, memory::format_tag::any,
+                        EXPAND_SIZES_2D(16, 2560, 48, 1, 1)}));
 } // namespace dnnl
