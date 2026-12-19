@@ -165,7 +165,11 @@ status_t ref_pooling_fwd_t::execute_forward(const exec_ctx_t &ctx) const {
                     * (KH - ih_start_excluded - ih_end_excluded)
                     * (KW - iw_start_excluded - iw_end_excluded);
         }
-        d /= num_summands;
+        // [fork] The check that rejects exclude-padding windows lying wholly
+        // in the padding is commented out in common/pooling.cpp, so such a
+        // window can reach here with no summands. Its average is 0, as in
+        // OpenVINO, instead of 0 / 0 = NaN.
+        if (num_summands > 0) d /= num_summands;
 
         const auto &p = pd()->attr()->post_ops_;
         for (int i = 0; i < p.len(); i++) {
