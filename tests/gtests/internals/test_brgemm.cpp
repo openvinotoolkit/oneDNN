@@ -289,4 +289,34 @@ TEST_P(brgemm_test_t, TestsBRGEMM) {}
 INSTANTIATE_TEST_SUITE_P(TestBRGEMMSimple, brgemm_test_t,
         ::testing::ValuesIn(params_creator_t().create_simple_brgemm_params()));
 
+TEST(brgemm_blocking_test_t, TestsAVX2LargeKAccumulators) {
+    using namespace impl::cpu::x64;
+    using impl::dim_t;
+    SKIP_IF(!dnnl::mayiuse(cpu_isa::avx2), "Test requires AVX2.");
+
+    auto init_and_finalize = [](dim_t M, dim_t N, dim_t K, dim_t ldb) {
+        brgemm_desc_t desc;
+        const impl::status_t st = brgemm_desc_init(&desc, cpu_isa_t::avx2,
+                brgemm_addr, impl::data_type::f32, impl::data_type::f32, false,
+                false, brgemm_row_major, 1.f, 0.f, K, ldb, N, M, N, K);
+        EXPECT_EQ(st, dnnl_success);
+        EXPECT_EQ(brgemm_desc_finalize(&desc), dnnl_success);
+        return desc;
+    };
+
+    for (dim_t K : {2560, 4096, 8192}) {
+        const auto desc24 = init_and_finalize(64, 24, K, 24);
+        EXPECT_GE(desc24.bd_block * desc24.ld_block2, 10);
+
+        const auto desc16 = init_and_finalize(64, 16, K, 16);
+        EXPECT_GE(desc16.bd_block * desc16.ld_block2, 10);
+    }
+
+    // Small M still adapts bd_block cleanly without forcing unnecessary tails.
+    const auto desc_m1 = init_and_finalize(1, 24, 8192, 24);
+    EXPECT_EQ(desc_m1.bd_block, 1);
+    const auto desc_m3 = init_and_finalize(3, 24, 8192, 24);
+    EXPECT_EQ(desc_m3.bd_block, 3);
+}
+
 } // namespace dnnl
