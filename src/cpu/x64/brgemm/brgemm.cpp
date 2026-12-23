@@ -307,7 +307,7 @@ status_t brgemm_desc_init(brgemm_desc_t *brg, cpu_isa_t isa,
         return status::unimplemented;
 
     if (utils::everyone_is(false, brg->is_int8, brg->is_bf16, brg->is_f32,
-                brg->is_f16 /*, brg->is_fp8*/))
+                brg->is_f16, brg->is_fp8))
         return status::unimplemented;
 
     // Only avx512_core_amx kernel supports u8 weights.
@@ -755,6 +755,13 @@ status_t brgemm_desc_finalize(brgemm_desc_t *brg) {
                 = brg->bdb_tail > 0 ? brg->bdb_tail : brg->bd_block;
         if ((max_vpad > min_bd_block)) return status::unimplemented;
     }
+
+    // Per-K (block-wise) scales and per-(M,N) compensation are applied to the
+    // partial result of every brgemm call. Only the AMX uker implements that
+    // for tile accumulators; the base kernel would silently drop them.
+    if (brg->is_tmm && !brg->can_dispatch_uker()
+            && (brg->has_per_k_scales() || brg->with_per_mn_compensation))
+        return status::unimplemented;
 
     // Required for EVEX encoding for offsets
     // The kernel brgemm_amx_uker_t has support of large offsets in post-ops
