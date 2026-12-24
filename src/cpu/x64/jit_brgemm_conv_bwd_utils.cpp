@@ -2165,14 +2165,18 @@ void init_scratchpad(memory_tracking::registrar_t &scratchpad,
                 static_cast<size_t>(jcp.nthr) * jcp.adjusted_batch_size,
                 sizeof(brgemm_batch_element_t), 64, P4K);
 
-    size_t inp_buffer_size
-            = static_cast<size_t>(jcp.nthr) * jcp.inp_buffer_size;
-    scratchpad.book(
-            key_conv_brgemm_inp_buffer, inp_buffer_size, jcp.src_dsz, 0, P4K);
-    size_t inp_buffer_mask_size
-            = static_cast<size_t>(jcp.nthr) * jcp.inp_buffer_mask_size;
-    scratchpad.book(key_conv_brgemm_inp_buffer_mask, inp_buffer_mask_size,
-            sizeof(uint8_t), 0, P4K);
+    // The per-thread copy of the padded diff_dst (and its mask) is used only
+    // by exec_trans; exec_base reads diff_dst directly.
+    if (jcp.exec_type == exec_trans) {
+        size_t inp_buffer_size
+                = static_cast<size_t>(jcp.nthr) * jcp.inp_buffer_size;
+        scratchpad.book(key_conv_brgemm_inp_buffer, inp_buffer_size,
+                jcp.src_dsz, 0, P4K);
+        size_t inp_buffer_mask_size
+                = static_cast<size_t>(jcp.nthr) * jcp.inp_buffer_mask_size;
+        scratchpad.book(key_conv_brgemm_inp_buffer_mask, inp_buffer_mask_size,
+                sizeof(uint8_t), 0, P4K);
+    }
 
     if (jcp.exec_type == exec_trans && jcp.has_uneven_iw) {
         size_t out_buffer_size
