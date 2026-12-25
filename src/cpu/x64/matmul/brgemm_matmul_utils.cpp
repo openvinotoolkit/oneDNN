@@ -670,7 +670,8 @@ status_t brgemm_matmul_conf_utils_t::set_or_check_B_tag(memory_desc_t &B_md,
                     blocked_32n_B_layout_tag, blocked_16n_B_layout_tag);
         } else {
             bgmmc.wei_tag = blocked_B_layouts_allowed && !bgmmc.is_runtime_N
-                            && !bgmmc.is_int4_weights
+                            && (!bgmmc.is_int4_weights
+                                    || is_int4_blocked_B_supported())
                     ? memory_desc_matches_one_of_tag(B_md,
                               plain_tensor_layout_tag,
                               transposed_tensor_layout_tag,
@@ -889,6 +890,23 @@ format_tag_t brgemm_matmul_conf_utils_t::pick_blocked_B_layout(
     }
 
     return format_tag::undef;
+}
+
+// Int4 weights of bf16 weights decompression can use explicitly set VNNI-2
+// blocked B layouts on AVX-512 (`any` keeps the plain layout). Copy-B reads
+// them in whole row pairs, so every per-K group has to start at one.
+bool brgemm_matmul_conf_utils_t::is_int4_blocked_B_supported() const {
+    if (!bgmmc.is_int4_weights || !is_bf16_with_int_wei()) return false;
+    if (bgmmc.with_int8_grouped_quantization || bgmmc.ndims > 3) return false;
+    if (!is_superset(bgmmc.isa, avx512_core) || bgmmc.is_runtime_K
+            || bgmmc.is_runtime_N)
+        return false;
+
+    auto is_group_ok = [&](bool is_per_k, dim_t k_group) {
+        return !is_per_k || k_group >= bgmmc.K || k_group % 2 == 0;
+    };
+    return is_group_ok(bgmmc.is_wei_scale_per_k, bgmmc.wei_scales_k_gsize)
+            && is_group_ok(bgmmc.is_wei_zp_per_k, bgmmc.wei_zp_k_gsize);
 }
 
 brgemm_broadcast_t get_zp_type(const primitive_attr_t &attr, int arg) {
@@ -2115,12 +2133,13 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
         bgmmc.tr_b_dt_sz = types::data_type_size(f32);
     }
 
-    // int4 weights decompression only supports plain and transpose layouts
-    // TODO: enable int4 reorder and extend support to blocked weights
-    // layout when needed
+    // int4 weights decompression supports plain and transposed layouts and,
+    // when `is_int4_blocked_B_supported()`, the VNNI-2 blocked ones.
     if (bgmmc.with_wei_decompression && bgmmc.is_int4_weights)
         VCONDCHECK_BG(bm_conf_utils.check_is_plain(bgmmc.wei_tag)
-                        || bm_conf_utils.check_is_transposed(bgmmc.wei_tag),
+                        || bm_conf_utils.check_is_transposed(bgmmc.wei_tag)
+                        || (bgmmc.blocked_B
+                                && bm_conf_utils.is_int4_blocked_B_supported()),
                 VERBOSE_UNSUPPORTED_TAG);
 
     const bool transposed_A = bm_conf_utils.check_is_transposed(bgmmc.src_tag);
@@ -2366,6 +2385,16 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
                           && bgmmc.N_blk != bgmmc.N),
             "The first coordinate of every N_blk that is larger than LDB "
             "needs to be divisible by LDB");
+
+    // Blocked int4 weights are read in whole VNNI-2 row pairs and whole N
+    // blocks of the layout.
+    if (bgmmc.blocked_B && bgmmc.is_int4_weights) {
+        VCONDCHECK_BG(bgmmc.K_blk >= bgmmc.K || bgmmc.K_blk % 2 == 0,
+                VERBOSE_BLOCKING_FAIL, "K_blk is not aligned to blocked B");
+        VCONDCHECK_BG(bgmmc.N_blk >= bgmmc.N
+                        || bgmmc.N_blk % bgmmc.wei_n_blk == 0,
+                VERBOSE_BLOCKING_FAIL, "N_blk is not aligned to blocked B");
+    }
 
     if (bgmmc.is_gemv && bgmmc.gemv_swap_a_b) {
         bgmmc.LDC = bgmmc.LDD = 1;

@@ -414,6 +414,8 @@ struct brgemm_matmul_conf_utils_t {
 
     inline bool check_n_blk_fixed() const { return n_blk_fixed; }
 
+    bool is_int4_blocked_B_supported() const;
+
     inline bool check_is_transposed(format_tag_t tag) const {
         return tag == transposed_tensor_layout_tag;
     }

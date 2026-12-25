@@ -6269,10 +6269,14 @@ struct jit_brgemm_matmul_copy_b_cvt_bf16_t
         , req_zp_b_shift_(
                   conf_->has_zero_point_b && conf_->with_wei_decompression)
         , req_apply_wei_scales_(conf_->apply_scales_in_buffer_b)
-        , reserved_regs_(req_apply_wei_scales_ ? 6
-                          : req_zp_b_shift_    ? 4
-                          : is_src_int4_       ? 1
-                                               : 0)
+        , use_int4_lut_(is_src_int4_ && !conf_->has_zero_point_b
+                  && is_superset(conf_->isa, avx512_core)
+                  && cpu().has(Xbyak::util::Cpu::tAVX512_VBMI))
+        , reserved_regs_(use_int4_lut_     ? 10
+                          : req_apply_wei_scales_ ? 6
+                          : req_zp_b_shift_       ? 4
+                          : is_src_int4_          ? 1
+                                                  : 0)
         , is_wei_grouped_over_k_(
                   conf_->is_wei_zp_per_k || conf_->is_wei_scale_per_k) {}
 
@@ -6296,6 +6300,9 @@ private:
     const dim_t src_stride_, tr_src_stride_;
     const bool req_zp_b_shift_;
     const bool req_apply_wei_scales_;
+    // Int4 without zero points: nibbles are converted to f32 by a vpermps
+    // lookup instead of shifts and vcvtdq2ps.
+    const bool use_int4_lut_;
     const int reserved_regs_;
     const bool is_wei_grouped_over_k_;
 
@@ -6320,6 +6327,10 @@ private:
     Vmm vmm_tmp = Vmm(3);
     Vmm vmm_wei_scales0 = Vmm(4);
     Vmm vmm_wei_scales1 = Vmm(5);
+    Vmm vmm_int4_lut = Vmm(6);
+    Vmm vmm_int4_shifts = Vmm(7);
+    Vmm vmm_int4_idx_lo = Vmm(8);
+    Vmm vmm_int4_idx_hi = Vmm(9);
 
     Vmm get_vmm(const int blk, const int idx) {
         const int max_isa_regs = isa_num_vregs(conf_->isa);
@@ -6393,6 +6404,33 @@ void jit_brgemm_matmul_copy_b_cvt_bf16_t<Vmm>::init_masks() {
         kmovq(kAAAA, reg_tmp);
         mov(reg_tmp, 0x5555555555555555);
         kmovq(k5555, reg_tmp);
+    }
+
+    if (use_int4_lut_) {
+        // f32 values of the 16 nibbles.
+        alignas(64) static constexpr const float s4_lut[16] = {0.f, 1.f, 2.f,
+                3.f, 4.f, 5.f, 6.f, 7.f, -8.f, -7.f, -6.f, -5.f, -4.f, -3.f,
+                -2.f, -1.f};
+        alignas(64) static constexpr const float u4_lut[16] = {0.f, 1.f, 2.f,
+                3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f,
+                14.f, 15.f};
+        // A byte holds K rows (0, 1) of a column: even dword lanes take the
+        // low nibble, odd lanes the high one (vpermps uses the low 4 bits).
+        alignas(64) static constexpr const uint32_t shifts[16]
+                = {0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4};
+        alignas(64) static constexpr const uint32_t idx_lo[16]
+                = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+        alignas(64) static constexpr const uint32_t idx_hi[16]
+                = {8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
+        const bool is_s4 = conf_->orig_wei_dt == data_type::s4;
+        mov(reg_tmp, reinterpret_cast<size_t>(is_s4 ? s4_lut : u4_lut));
+        vmovups(vmm_int4_lut, ptr[reg_tmp]);
+        mov(reg_tmp, reinterpret_cast<size_t>(shifts));
+        vmovdqa32(vmm_int4_shifts, ptr[reg_tmp]);
+        mov(reg_tmp, reinterpret_cast<size_t>(idx_lo));
+        vmovdqa32(vmm_int4_idx_lo, ptr[reg_tmp]);
+        mov(reg_tmp, reinterpret_cast<size_t>(idx_hi));
+        vmovdqa32(vmm_int4_idx_hi, ptr[reg_tmp]);
     }
 }
 
@@ -6490,13 +6528,22 @@ void jit_brgemm_matmul_copy_b_cvt_bf16_t<Vmm>::copy_block(
         auto load_addr0 = maybe_EVEX_compress_addr(reg_src, offset);
         auto load_addr1 = maybe_EVEX_compress_addr(reg_src, offset + stride);
 
-        const bool is_n_tail = ncolumns - n < n_blk_step;
-        const bool is_k_tail = nrows - k < k_blk_step;
-
+        if (use_int4_lut_) {
+            // 16 bytes: columns [0, 8) and [8, 16), K rows (0, 1) each.
+            vmovdqu8(Xbyak::Xmm(src_vmm1.getIdx()), load_addr0);
+            vpermb(src_vmm0, vmm_int4_idx_lo, src_vmm1);
+            vpermb(src_vmm1, vmm_int4_idx_hi, src_vmm1);
+            vpsrlvd(src_vmm0, src_vmm0, vmm_int4_shifts);
+            vpsrlvd(src_vmm1, src_vmm1, vmm_int4_shifts);
+            vpermps(src_vmm0, src_vmm0, vmm_int4_lut);
+            vpermps(src_vmm1, src_vmm1, vmm_int4_lut);
+            apply_scales(src_vmm0, vmm_wei_scales0);
+            apply_scales(src_vmm1, vmm_wei_scales1);
+            downconvert_to_dst_dt(src_vmm0, src_vmm1, conf_->wei_dt);
+            return;
+        }
         load_value(src_vmm0, load_addr0, vmm_permd, conf_->orig_wei_dt);
         load_value(src_vmm1, load_addr1, vmm_permd, conf_->orig_wei_dt);
-        get_wei_scales(n, is_n_tail, is_k_tail);
-        get_zero_points(n, is_n_tail, is_k_tail);
         decompress_and_downcvt_2reg(src_vmm0, src_vmm1, vmm_zp_b_val0,
                 vmm_zp_b_val1, vmm_wei_scales0, vmm_wei_scales1,
                 conf_->orig_wei_dt, conf_->wei_dt);
@@ -6504,9 +6551,16 @@ void jit_brgemm_matmul_copy_b_cvt_bf16_t<Vmm>::copy_block(
 
     maybe_update_strides(nrows);
 
+    // Scales and zero points do not vary over K within a call (groups over K
+    // are handled outside), so they are loaded once per column block.
     int iter = 0;
-    for_(int k = 0; k < nrows; k += k_blk_step)
     for (int n = 0; n < ncolumns; n += n_blk_step) {
+        if (!zeropad) {
+            const bool is_n_tail = ncolumns - n < n_blk_step;
+            get_wei_scales(n, is_n_tail, false);
+            get_zero_points(n, is_n_tail, false);
+        }
+    for (int k = 0; k < nrows; k += k_blk_step) {
         const int k_blk = k / k_blk_step;
         const dim_t tr_src_off
                 = k_blk * tr_src_stride_ + n * k_blk_step * tr_typesize_;
@@ -6530,6 +6584,7 @@ void jit_brgemm_matmul_copy_b_cvt_bf16_t<Vmm>::copy_block(
         uni_vmovups(store_addr, store_vmm);
 
         iter++;
+    }
     }
 }
 
@@ -6635,8 +6690,15 @@ void jit_brgemm_matmul_copy_b_cvt_bf16_t<Vmm>::generate() {
 
         L(main_N_loop);
         compute_K_loop(static_cast<int>(conf_->LDB));
-        add(reg_src, conf_->LDB2 * typesize_);
+        // Next N block of the blocked weights, buffer B is blocked by LDB2.
+        add(reg_src, conf_->B_strides[0] / src_elems_per_byte_);
         add(reg_tr_src, conf_->LDB2 * tr_typesize_);
+        if (conf_->is_wei_zp_per_n)
+            add(reg_wei_zp,
+                    static_cast<int>(types::elements_to_bytes(
+                            conf_->wei_zp_dt, conf_->LDB)));
+        if (req_apply_wei_scales_ && conf_->is_wei_scale_per_n)
+            add(reg_wei_scales, conf_->LDB * wei_scales_typesize_);
 
         sub(reg_N_blk, conf_->LDB);
         cmp(reg_N_blk, conf_->LDB);
