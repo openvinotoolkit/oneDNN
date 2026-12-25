@@ -70,6 +70,9 @@ struct brgemm_matmul_t : public primitive_t {
         }
 
     private:
+        bool wei_decomp_immediate_ok() const;
+        status_t init_wei_decomp_immediate();
+
         brgemm_desc_t brg_descs_[max_num_brg_kernels_matmul];
         brgemm_matmul_conf_t bgmmc_;
     };
@@ -88,6 +91,7 @@ private:
 
     const pd_t *pd() const { return (const pd_t *)primitive_t::pd().get(); }
     status_t execute_body(const exec_ctx_t &ctx) const;
+    status_t execute_wei_decomp_immediate(const exec_ctx_t &ctx) const;
     void compute_kernel(const brg_matmul_exec_ctx_t &brgmm_ctx,
             const char *A_data_batch_ptr, const char *B_data_batch_ptr,
             int ithr, dim_t b_idx, dim_t m_blk_idx, dim_t n_blk_idx,

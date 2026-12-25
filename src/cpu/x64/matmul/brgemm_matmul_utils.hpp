@@ -145,6 +145,12 @@ struct brgemm_matmul_conf_t {
     bool s8s8_compensation_required;
     bool packed_sparse_weights;
     bool with_wei_decompression;
+    // Small M with VNNI-2 blocked int4 weights: brgemm decompresses B in
+    // registers, no copy-B (see brgemm_matmul_t::execute_wei_decomp_immediate).
+    bool wei_decomp_immediate;
+    dim_t wei_decomp_imm_B_blk_stride; // bytes between 64-column blocks
+    data_type_t wei_decomp_imm_scales_dt;
+    int wei_decomp_imm_scales_mask;
     int postops_inst_count;
 
     bool use_buffer_a;

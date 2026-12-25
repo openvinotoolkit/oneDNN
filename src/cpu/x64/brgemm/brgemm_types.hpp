@@ -521,6 +521,9 @@ struct brgemm_desc_t {
     bool is_input_convert() const { return is_bf32 || is_fp8_via_convert(); }
 
     bool with_wei_decomp = false;
+    // Int4 weights: the first K row of a pair is in the low nibble (oneDNN
+    // order) instead of the high one (inner product blocked layouts).
+    bool wei_decomp_int4_lo_first = false;
     bool with_grouped_wei_decomp = false;
     bool with_wei_decomp_scales = false;
     bool with_wei_decomp_zero_points = false;

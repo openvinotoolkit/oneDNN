@@ -4074,7 +4074,7 @@ void jit_brgemm_kernel_t<Wmm>::gemm_microkernel(int bd_block2, bool is_bdb_tail,
                             uni_vcvtdq2ps(vmm_load, vmm_load);
                         } else if (brg.dt_b == data_type::u4) {
                             uni_vpmovzxbd(vmm_load, addr);
-                            if (rd % 2 == 0) {
+                            if ((rd % 2 == 0) != brg.wei_decomp_int4_lo_first) {
                                 uni_vpsrld(vmm_load, vmm_load, 4);
                             } else {
                                 uni_vpslld(vmm_load, vmm_load, 28);
@@ -4082,7 +4082,7 @@ void jit_brgemm_kernel_t<Wmm>::gemm_microkernel(int bd_block2, bool is_bdb_tail,
                             }
                             uni_vcvtdq2ps(vmm_load, vmm_load);
                         } else if (brg.dt_b == data_type::s4) {
-                            if (rd % 2 == 0) {
+                            if ((rd % 2 == 0) != brg.wei_decomp_int4_lo_first) {
                                 uni_vpmovsxbd(vmm_load, addr);
                                 vpsrad(vmm_load, vmm_load, 4);
                             } else {

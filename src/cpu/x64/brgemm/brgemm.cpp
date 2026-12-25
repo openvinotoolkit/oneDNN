@@ -947,6 +947,7 @@ int brgemm_cmp(const brgemm_desc_t &lhs, const brgemm_desc_t &rhs) {
     CMP_BRGEMM_FIELD(zp_type_c);
 
     CMP_BRGEMM_FIELD(skip_wei_scales);
+    CMP_BRGEMM_FIELD(wei_decomp_int4_lo_first);
     CMP_BRGEMM_FIELD(is_single_wei_scale);
     CMP_BRGEMM_FIELD(is_per_n_wei_scales);
     CMP_BRGEMM_FIELD(is_per_k_wei_scales);

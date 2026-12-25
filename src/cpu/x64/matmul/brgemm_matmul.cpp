@@ -332,6 +332,13 @@ status_t brgemm_matmul_t<isa>::pd_t::init(engine_t *engine) {
     VDISPATCH_MATMUL(check_reduce(), VERBOSE_UNSUPPORTED_FEATURE,
             "reduce is not supported");
 
+    if (is_bf16_with_int_wei && wei_decomp_immediate_ok()) {
+        // The non-AMX implementations take it, see wei_decomp_immediate_ok().
+        VDISPATCH_MATMUL(!is_superset(isa, avx512_core_amx),
+                VERBOSE_UNSUPPORTED_ISA);
+        return init_wei_decomp_immediate();
+    }
+
     CHECK(init_brgemm_matmul_conf(isa, bgmmc_, *desc(), src_md_, weights_md_,
             dst_md_, bias_md_, attr_));
 
@@ -518,9 +525,174 @@ status_t brgemm_matmul_t<isa>::pd_t::init(engine_t *engine) {
     return status::success;
 }
 
+// M <= 4 with VNNI-2 blocked int4 weights (bf16 src): B is decompressed in
+// registers by the brgemm kernel as the inner product GEMV does, no copy-B.
+template <cpu_isa_t isa>
+bool brgemm_matmul_t<isa>::pd_t::wei_decomp_immediate_ok() const {
+    if (!getenv_int_user("MATMUL_WEI_DECOMP_IMMEDIATE", 1)) return false;
+    if (!is_superset(isa, avx512_core)) return false;
+    if (!one_of(weights_md_.data_type, s4, u4)) return false;
+    if (src_md_.ndims != 2 || has_runtime_dims_or_strides()) return false;
+
+    const dim_t M = src_md_.dims[0], K = src_md_.dims[1];
+    const dim_t N = weights_md_.dims[1];
+    // The decompressing kernel handles whole 32-row K blocks only.
+    if (M > 4 || N % 16 != 0 || K % 32 != 0) return false;
+
+    const memory_desc_wrapper src_d(src_md_), wei_d(weights_md_);
+    if (!src_d.format_any() && !src_d.matches_tag(format_tag::ab))
+        return false;
+    if (!wei_d.matches_tag(format_tag::BA16a64b2a)) return false;
+    if (dst_md_.format_kind != format_kind::any
+            && !memory_desc_wrapper(dst_md_).matches_tag(format_tag::ab))
+        return false;
+    if (!attr()->post_ops_.has_default_values()) return false;
+    if (!attr()->zero_points_.has_default_values()) return false;
+
+    const auto &sc = attr()->scales_;
+    if (!sc.has_default_values(DNNL_ARG_SRC)
+            || !sc.has_default_values(DNNL_ARG_DST))
+        return false;
+    if (!sc.has_default_values(DNNL_ARG_WEIGHTS)) {
+        if (sc.get_data_type(DNNL_ARG_WEIGHTS) != f32) return false;
+        const int mask = sc.get_mask(DNNL_ARG_WEIGHTS);
+        if (mask == 3) {
+            const dim_t g = sc.get_group(DNNL_ARG_WEIGHTS, 0);
+            if (sc.get_group(DNNL_ARG_WEIGHTS, 1) != 1 || g % 2 != 0
+                    || K % g != 0)
+                return false;
+        } else if (!one_of(mask, 0, 2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <cpu_isa_t isa>
+status_t brgemm_matmul_t<isa>::pd_t::init_wei_decomp_immediate() {
+    if (src_md_.format_kind == format_kind::any)
+        CHECK(memory_desc_init_by_tag(src_md_, format_tag::ab));
+    if (dst_md_.format_kind == format_kind::any)
+        CHECK(memory_desc_init_by_tag(dst_md_, format_tag::ab));
+    if (with_bias() && bias_md_.format_kind == format_kind::any)
+        CHECK(memory_desc_init_by_tag(bias_md_, format_tag::ab));
+    CHECK(attr_.set_default_formats(&dst_md_));
+
+    const dim_t M = src_md_.dims[0], K = src_md_.dims[1];
+    const dim_t N = weights_md_.dims[1];
+    bgmmc_ = zero<decltype(bgmmc_)>();
+    bgmmc_.isa = isa;
+    bgmmc_.nthr = dnnl_get_max_threads();
+    bgmmc_.M = M;
+    bgmmc_.N = N;
+    bgmmc_.K = K;
+    bgmmc_.batch = 1;
+    bgmmc_.src_dt = src_md_.data_type;
+    bgmmc_.wei_dt = weights_md_.data_type;
+    bgmmc_.dst_dt = dst_md_.data_type;
+    bgmmc_.with_bias = with_bias();
+    bgmmc_.bia_dt = with_bias() ? bias_md_.data_type : data_type::undef;
+    bgmmc_.LDA = memory_desc_wrapper(src_md_).blocking_desc().strides[0];
+    bgmmc_.LDD = N;
+    bgmmc_.wei_decomp_immediate = true;
+    // Int4 elements, two per byte.
+    bgmmc_.wei_decomp_imm_B_blk_stride
+            = memory_desc_wrapper(weights_md_).blocking_desc().strides[1] / 2;
+
+    // brgemm takes weights decompression parameters in the inner product
+    // form: weights {N, K} and scales dims {N or 1, K groups}.
+    const auto &sc = attr()->scales_;
+    const bool with_scales = !sc.has_default_values(DNNL_ARG_WEIGHTS);
+    const int mask = with_scales ? sc.get_mask(DNNL_ARG_WEIGHTS) : -1;
+    bgmmc_.wei_decomp_imm_scales_mask = mask;
+    bgmmc_.wei_decomp_imm_scales_dt = with_scales ? f32 : data_type::undef;
+    // Without scales the kernel gets a common unit scale: for a single row it
+    // accumulates through the scale multiplication.
+    primitive_attr_t brg_attr;
+    const dim_t groups = mask == 3 ? K / sc.get_group(DNNL_ARG_WEIGHTS, 0) : 1;
+    const dims_t sdims = {mask > 0 ? N : 1, groups};
+    CHECK(brg_attr.scales_.set_scales(DNNL_ARG_WEIGHTS, sdims, 2, f32));
+    memory_desc_t brg_wei_md;
+    const dims_t wdims = {N, K};
+    CHECK(memory_desc_init_by_tag(
+            brg_wei_md, 2, wdims, weights_md_.data_type, format_tag::ab));
+
+    // Kernel i computes 16 * (i + 1) columns of one 64-column block.
+    for (int i = 0; i < 4; i++) {
+        brgemm_desc_t &brg = brg_descs_[i];
+        CHECK(brgemm_desc_init(&brg, isa, brgemm_addr, src_md_.data_type,
+                weights_md_.data_type, false, false, brgemm_row_major, 1.f,
+                0.f, bgmmc_.LDA, 64, N, M, 16 * (i + 1), K, nullptr, false,
+                true, false, &brg_wei_md, &brg_attr));
+        brg.wei_decomp_int4_lo_first = true;
+        CHECK(brgemm_desc_set_postops(
+                &brg, attr(), &dst_md_, N, bgmmc_.bia_dt, true));
+        brgemm_attr_t brgattr;
+        brgattr.max_bs = 1;
+        CHECK(brgemm_desc_set_attr(&brg, brgattr));
+        CHECK(brgemm_desc_finalize(&brg));
+    }
+    return status::success;
+}
+
+template <cpu_isa_t isa>
+status_t brgemm_matmul_t<isa>::execute_wei_decomp_immediate(
+        const exec_ctx_t &ctx) const {
+    const auto &bgmmc = pd()->get_brgemm_matmul_conf();
+    const auto *src = CTX_IN_MEM(const char *, DNNL_ARG_SRC);
+    const auto *wei = CTX_IN_MEM(const char *, DNNL_ARG_WEIGHTS);
+    const auto *bias = CTX_IN_MEM(const char *, DNNL_ARG_BIAS);
+    auto *dst = CTX_OUT_MEM(char *, DNNL_ARG_DST);
+    const auto *scales = CTX_IN_MEM(
+            const char *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS);
+
+    // Threads split N in units of whole 64-column blocks where possible:
+    // narrower brgemm calls are slower than the load imbalance they avoid.
+    const dim_t ucols = bgmmc.N % 64 == 0 ? 64 : bgmmc.N % 32 == 0 ? 32 : 16;
+    const dim_t units = bgmmc.N / ucols;
+    const int nthr = static_cast<int>(nstl::min<dim_t>(bgmmc.nthr, units));
+    const size_t dst_sz = types::data_type_size(bgmmc.dst_dt);
+    const size_t bia_sz
+            = bgmmc.with_bias ? types::data_type_size(bgmmc.bia_dt) : 0;
+    const bool scales_per_n = bgmmc.wei_decomp_imm_scales_mask > 0;
+
+    parallel(nthr, [=](const int ithr, const int nthr) {
+        dim_t start = 0, end = 0;
+        balance211(units, nthr, ithr, start, end);
+        for (dim_t n = start * ucols; n < end * ucols;) {
+            const dim_t chunk = nstl::min(64 - n % 64, end * ucols - n);
+            const auto *ker = brg_kernels_[chunk / 16 - 1].get();
+            brgemm_batch_element_t be;
+            be.ptr.A = src;
+            be.ptr.B = wei + (n / 64) * bgmmc.wei_decomp_imm_B_blk_stride
+                    + n % 64;
+            char *ptr_D = dst + n * dst_sz;
+            const brgemm_post_ops_data_t post_ops_data(
+                    bias ? bias + n * bia_sz : nullptr, nullptr,
+                    static_cast<size_t>(n));
+            static const float unit_scale = 1.f;
+            const char *ptr_scales = scales
+                    ? scales + (scales_per_n ? n * sizeof(float) : 0)
+                    : reinterpret_cast<const char *>(&unit_scale);
+            brgemm_kernel_execute_postops(ker, 1, &be, ptr_D, ptr_D,
+                    post_ops_data, nullptr, nullptr, ptr_scales);
+            n += chunk;
+        }
+    });
+    return status::success;
+}
+
 template <cpu_isa_t isa>
 status_t brgemm_matmul_t<isa>::init(engine_t *engine) {
     const auto &bgmmc = pd()->get_brgemm_matmul_conf();
+    if (bgmmc.wei_decomp_immediate) {
+        for (int i = 0; i < 4; i++) {
+            brgemm_kernel_t *ker = nullptr;
+            CHECK(brgemm_kernel_create(&ker, pd()->get_brg_desc(i)));
+            CHECK(safe_ptr_assign(brg_kernels_[i], ker));
+        }
+        return status::success;
+    }
     const int max_m_ker_idx
             = bgmmc.is_runtime_M ? max_num_dynamic_m_tails + 1 : 2;
     const int max_n_ker_idx
@@ -622,6 +794,8 @@ bool brgemm_matmul_t<isa>::determine_prefetch(const dim_t mb, const dim_t m_end,
 
 template <cpu_isa_t isa>
 status_t brgemm_matmul_t<isa>::execute_body(const exec_ctx_t &ctx) const {
+    if (pd()->get_brgemm_matmul_conf().wei_decomp_immediate)
+        return execute_wei_decomp_immediate(ctx);
     const auto src_d = ctx.memory_mdw(DNNL_ARG_SRC, pd()->src_md());
     const auto weights_d = ctx.memory_mdw(DNNL_ARG_WEIGHTS, pd()->weights_md());
     const auto dst_d = ctx.memory_mdw(DNNL_ARG_DST, pd()->dst_md());
